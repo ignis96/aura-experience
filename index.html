@@ -266,67 +266,58 @@ function showErr(title, msg) {
 async function loadModel() {
   document.getElementById('loadSub').textContent = 'Caricamento libreria AI…';
 
-  // Dynamic import ESM module — try multiple CDNs
   const VISION_CDNS = [
     'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs',
     'https://unpkg.com/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs',
   ];
-
   const WASM_CDNS = [
     'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
     'https://unpkg.com/@mediapipe/tasks-vision@0.10.14/wasm',
   ];
-
-  // Model hosted directly in the repo to avoid Google Storage blocks
-  // Falls back to official URL
   const MODEL_URLS = [
-    './selfie_segmenter.tflite',  // locale nel repo GitHub — più veloce e affidabile
+    './selfie_segmenter.tflite',
     'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite',
   ];
 
+  // 1. Load vision module
   let visionModule = null;
   for (const cdn of VISION_CDNS) {
-    try {
-      visionModule = await import(cdn);
-      break;
-    } catch(e) { /* try next */ }
+    try { visionModule = await import(cdn); break; } catch(e) {}
   }
   if (!visionModule) throw new Error('Libreria AI non raggiungibile. Verifica connessione.');
 
   const { ImageSegmenter, FilesetResolver } = visionModule;
 
+  // 2. Load WASM
   document.getElementById('loadSub').textContent = 'Caricamento WASM…';
   let wasm = null;
   for (const wasmCDN of WASM_CDNS) {
-    try {
-      wasm = await FilesetResolver.forVisionTasks(wasmCDN);
-      break;
-    } catch(e) { /* try next */ }
+    try { wasm = await FilesetResolver.forVisionTasks(wasmCDN); break; } catch(e) {}
   }
   if (!wasm) throw new Error('Modulo WASM non raggiungibile. Verifica connessione.');
 
-  document.getElementById('loadSub').textContent = 'Caricamento modello segmentazione…';
-  let lastErr = null;
+  // 3. Load model — try each URL, try GPU then CPU delegate
+  document.getElementById('loadSub').textContent = 'Caricamento modello…';
   for (const modelUrl of MODEL_URLS) {
-    try {
-      segmenter = await ImageSegmenter.createFromOptions(wasm, {
-        baseOptions: {
-          modelAssetPath: modelUrl,
-          delegate: 'GPU',
-        },
-        outputCategoryMask: false,
-        outputConfidenceMasks: true,
-        runningMode: 'IMAGE',
-      });
-      break;
-    } catch(e) { lastErr = e; segmenter = null; }
+    if (segmenter) break;
+    for (const delegate of ['GPU', 'CPU']) {
+      try {
+        segmenter = await ImageSegmenter.createFromOptions(wasm, {
+          baseOptions: { modelAssetPath: modelUrl, delegate },
+          outputCategoryMask: false,
+          outputConfidenceMasks: true,
+          runningMode: 'IMAGE',
+        });
+        break;
+      } catch(e) { segmenter = null; }
+    }
   }
 
-  // If model completely fails, proceed without segmentation (show photo without cutout)
   if (!segmenter) {
-    console.warn('Segmentazione non disponibile, uso fallback:', lastErr);
+    // Proceed without segmentation — photo shown without cutout
+    console.warn('Segmentazione non disponibile, modalità base attivata');
     document.getElementById('loadSub').textContent = 'Modalità base attivata';
-    await new Promise(r => setTimeout(r, 800));
+    await new Promise(r => setTimeout(r, 600));
     return;
   }
 
@@ -390,10 +381,17 @@ function capturePhoto() {
   chosenAura = AURAS[Math.floor(Math.random()*AURAS.length)];
   maskedURL  = null;
 
-  // Run segmentation async — result used when scan finishes
-  runSegmentation(capCanvas).then(url=>{ maskedURL=url; }).catch(()=>{ maskedURL=capURL; });
+  // Aspetta sia il tempo minimo scan (2.8s) che la segmentazione
+  const minWait = new Promise(r => setTimeout(r, 2800));
+  const segWork = runSegmentation(capCanvas)
+    .then(url => { maskedURL = url; })
+    .catch(()  => { maskedURL = capURL; });
 
-  setTimeout(()=>{ capturing=false; buildResult(); }, 2800);
+  Promise.all([minWait, segWork]).then(() => {
+    if (!maskedURL) maskedURL = capURL; // safety fallback
+    capturing = false;
+    buildResult();
+  });
 }
 
 // ════════════ SEGMENTATION ════════════
